@@ -186,6 +186,19 @@ class CarlinkManager(
         private const val USB_WAIT_PERIOD_MS = 3000L
         private const val PAIR_TIMEOUT_MS = 15000L
 
+        // Phone-arrival watchdog. Times are measured from the end of adapter init while the
+        // session sits in CONNECTING with no phone. Deliberately patient: a first pairing can
+        // take 75s+ on the iPhone side, and every forced teardown costs the iPhone ~36s before
+        // it can open a new session. Remote logs filter on the "[CONNECT_WATCHDOG]" tag.
+        private const val CONNECT_SECOND_NUDGE_MS = 40_000L
+        private const val CONNECT_RESTART_MS = 90_000L
+        private const val CONNECT_RESTART_SLOW_MS = 300_000L
+        private const val CONNECT_FAST_CYCLES = 2 // soft restarts at 90s before the box reboot
+        private const val MAX_CONNECT_WATCHDOG_CYCLES = 5
+        private const val CONNECT_RETRY_MIN_INTERVAL_MS = 15_000L
+        private const val CONNECT_REBOOT_REATTACH_WAIT_MS = 20_000L
+        private const val MAX_CONNECT_PROGRESS_EXTENSIONS = 2
+
         // Auto-reconnect constants
         private const val MAX_RECONNECT_ATTEMPTS = 5
         private const val INITIAL_RECONNECT_DELAY_MS = 2000L // Start with 2 seconds
@@ -497,7 +510,15 @@ class CarlinkManager(
     private var mediaSessionManager: MediaSessionManager? = injectedMediaSessionManager
 
     // Timers
-    private var pairTimeout: Timer? = null
+    // Phone-arrival watchdog (replaces the old one-shot pair timeout)
+    @Volatile private var connectWatchdogJob: Job? = null
+    @Volatile private var connectWatchdogCycles = 0
+    @Volatile private var lastConnectRetryMs = 0L
+    @Volatile private var connectProgressExtensions = 0
+
+    // Bumped by every stop()/rebootAdapter(), so the watchdog recovery can tell that someone
+    // else (user action, another recovery path) took over the session while it was waiting.
+    private val sessionStopEpoch = java.util.concurrent.atomic.AtomicInteger(0)
     private var frameIntervalJob: Job? = null
 
     // Phone type tracking for keyframe request decisions
@@ -1155,19 +1176,161 @@ class CarlinkManager(
             }
         }
 
-        // Start pair timeout
+        startConnectWatchdog()
+    }
+
+    /**
+     * Watches the wait for a phone after adapter init.
+     *
+     * Without this the app could sit in CONNECTING ("Waiting for phone...") forever: the
+     * adapter keeps answering heartbeats, so no read error fires, and nothing re-triggered
+     * the connection. The only way out was a physical replug.
+     *
+     * Escalation while no phone has arrived ("known phone" = adapter DevList is non-empty):
+     *  - 15s: nudge the adapter. WIFI_CONNECT (auto-connect scan) for a known phone,
+     *    WIFI_PAIR (pairing mode) only when the adapter has no paired phone at all.
+     *  - 40s: second WIFI_CONNECT (known phone only).
+     *  - 90s, cycles 0-1: soft restart (graceful stop + start).
+     *  - 90s, cycle 2: reboot the adapter once.
+     *  - 5 min, later cycles (and every cycle with no known phone): soft restart.
+     * Stops after MAX_CONNECT_WATCHDOG_CYCLES so a car with no phone in it does not cycle
+     * the session forever.
+     */
+    private fun startConnectWatchdog(afterProgress: Boolean = false) {
         clearPairTimeout()
-        pairTimeout =
-            Timer().apply {
-                schedule(
-                    object : TimerTask() {
-                        override fun run() {
-                            adapterDriver?.sendCommand(CommandMapping.WIFI_PAIR)
-                        }
-                    },
-                    PAIR_TIMEOUT_MS,
+        if (!afterProgress) connectProgressExtensions = 0
+        val cycle = connectWatchdogCycles
+        connectWatchdogJob =
+            scope.launch {
+                var elapsed = 0L
+                val knownPhone: Boolean
+                if (afterProgress) {
+                    // The adapter just reported the phone (BT up / handshake running). Do not
+                    // nudge it mid-handshake; only keep the restart deadline, measured from now.
+                    knownPhone = true
+                } else {
+                    delay(PAIR_TIMEOUT_MS)
+                    elapsed = PAIR_TIMEOUT_MS
+                    if (state != State.CONNECTING) return@launch
+                    knownPhone = _deviceList.isNotEmpty()
+                    logInfo(
+                        "[CONNECT_WATCHDOG] No phone after ${PAIR_TIMEOUT_MS / 1000}s " +
+                            "(cycle=$cycle, knownPhone=$knownPhone)",
+                        tag = Logger.Tags.ADAPTR,
+                    )
+                    if (knownPhone) {
+                        retryWirelessConnect("first nudge", force = true)
+                    } else {
+                        val sent = adapterDriver?.sendCommand(CommandMapping.WIFI_PAIR) ?: false
+                        logInfo("[CONNECT_WATCHDOG] No paired phone - sent WIFI_PAIR: $sent", tag = Logger.Tags.ADAPTR)
+                    }
+
+                    if (knownPhone) {
+                        delay(CONNECT_SECOND_NUDGE_MS - elapsed)
+                        elapsed = CONNECT_SECOND_NUDGE_MS
+                        if (state != State.CONNECTING) return@launch
+                        retryWirelessConnect("no phone after ${elapsed / 1000}s", force = true)
+                    }
+                }
+
+                val restartAt =
+                    if (knownPhone && cycle <= CONNECT_FAST_CYCLES) CONNECT_RESTART_MS else CONNECT_RESTART_SLOW_MS
+                delay(restartAt - elapsed)
+                if (state != State.CONNECTING) return@launch
+
+                if (cycle >= MAX_CONNECT_WATCHDOG_CYCLES) {
+                    logWarn(
+                        "[CONNECT_WATCHDOG] No phone after $cycle recovery cycles - giving up automatic recovery",
+                        tag = Logger.Tags.ADAPTR,
+                    )
+                    return@launch
+                }
+
+                val reboot = knownPhone && cycle == CONNECT_FAST_CYCLES
+                logWarn(
+                    "[CONNECT_WATCHDOG] No phone after ${restartAt / 1000}s - " +
+                        (if (reboot) "rebooting adapter" else "restarting session") +
+                        " (cycle ${cycle + 1}/$MAX_CONNECT_WATCHDOG_CYCLES)",
+                    tag = Logger.Tags.ADAPTR,
                 )
+                // Run recovery in its own coroutine: stop() cancels this watchdog job.
+                scope.launch { runConnectWatchdogRecovery(cycle + 1, reboot) }
             }
+    }
+
+    private suspend fun runConnectWatchdogRecovery(
+        nextCycle: Int,
+        reboot: Boolean,
+    ) {
+        // A phone may have arrived between the watchdog's last check and this coroutine running.
+        if (state != State.CONNECTING) return
+        val targetMac = lastConnectTargetMac
+        setStatusText(if (reboot) "Phone not connecting — rebooting box..." else "Phone not connecting — restarting...")
+        withContext(Dispatchers.IO) { stop(reboot = reboot) }
+        val myEpoch = sessionStopEpoch.get()
+        connectWatchdogCycles = nextCycle // stop() reset it; carry it into the next start()
+        // The adapter re-enumerates after a reboot and the USB attach intent normally starts
+        // the session; the start() below is only the fallback for when that did not happen.
+        delay(if (reboot) CONNECT_REBOOT_REATTACH_WAIT_MS else 2000L)
+        // Someone else stopped/rebooted (user action) or already restarted the session.
+        if (sessionStopEpoch.get() != myEpoch || state != State.DISCONNECTED) return
+        if (targetMac != null) {
+            // Keep the phone the user picked in the Phones list across the restart.
+            pendingConnectTarget = targetMac
+            lastConnectTargetMac = targetMac
+        }
+        try {
+            withContext(Dispatchers.IO) { start() }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // e.g. ForegroundServiceStartNotAllowedException when the app is backgrounded.
+            // Must not escape: an uncaught exception in this scope would crash the app.
+            logError("[CONNECT_WATCHDOG] Restart failed: ${e.message}", tag = Logger.Tags.ADAPTR)
+        }
+    }
+
+    /**
+     * The adapter reported the phone (BT connected / device found / handshake phase) while we
+     * are still waiting for PLUGGED. Give the handshake a fresh restart deadline so the
+     * watchdog does not tear down a connection that is making progress. Bounded, so an adapter
+     * that loops BT-connect/WiFi-fail forever still gets recovered.
+     */
+    private fun noteConnectProgress(signal: String) {
+        if (state != State.CONNECTING) return
+        if (connectWatchdogJob?.isActive != true) return
+        if (connectProgressExtensions >= MAX_CONNECT_PROGRESS_EXTENSIONS) return
+        connectProgressExtensions++
+        logInfo(
+            "[CONNECT_WATCHDOG] Progress ($signal) - extending restart deadline " +
+                "($connectProgressExtensions/$MAX_CONNECT_PROGRESS_EXTENSIONS)",
+            tag = Logger.Tags.ADAPTR,
+        )
+        startConnectWatchdog(afterProgress = true)
+    }
+
+    /**
+     * Re-issue the auto-connect scan while waiting for a phone. Rate limited so repeated
+     * failure notices from the adapter cannot turn into a command storm.
+     */
+    private fun retryWirelessConnect(
+        reason: String,
+        force: Boolean = false,
+    ) {
+        if (state != State.CONNECTING) return
+        val now = android.os.SystemClock.uptimeMillis()
+        if (!force && now - lastConnectRetryMs < CONNECT_RETRY_MIN_INTERVAL_MS) return
+        lastConnectRetryMs = now
+        // Keep honouring a phone the user picked in the Phones list: a plain auto-connect
+        // scan could bring up a different paired phone instead.
+        val targetMac = lastConnectTargetMac
+        if (targetMac != null) {
+            val sent = adapterDriver?.sendAutoConnectByBtAddress(targetMac) ?: false
+            logInfo("[CONNECT_WATCHDOG] Re-sent AutoConnect_By_BtAddress ($reason): $sent", tag = Logger.Tags.ADAPTR)
+        } else {
+            val sent = adapterDriver?.sendCommand(CommandMapping.WIFI_CONNECT) ?: false
+            logInfo("[CONNECT_WATCHDOG] Re-sent WIFI_CONNECT ($reason): $sent", tag = Logger.Tags.ADAPTR)
+        }
     }
 
     /** True if a stop/release/reboot/error asked the in-flight start() setup to abort. */
@@ -1253,6 +1416,8 @@ class CarlinkManager(
     fun stop(reboot: Boolean = false) {
         logDebug("[LIFECYCLE] stop() called - clearing keyframe schedule and phoneType", tag = Logger.Tags.VIDEO)
         clearPairTimeout()
+        connectWatchdogCycles = 0
+        sessionStopEpoch.incrementAndGet()
         cancelDelayedKeyframe()
         cancelReconnect() // Cancel any pending auto-reconnect
         negotiationRejected = false // Clear rejection flag for fresh connection
@@ -1493,6 +1658,7 @@ class CarlinkManager(
         // deliberately preserved here — reboot is user-initiated recovery, not a clean-slate
         // reset. If you want reboot to clear escalation state too, reset them here.
         logWarn("[LIFECYCLE] Reboot adapter requested", tag = Logger.Tags.ADAPTR)
+        sessionStopEpoch.incrementAndGet()
         cancelReconnect()
         stopMicrophoneCapture()
         // Mid-setup, start() owns the driver: it sends DisconnectPhone+CloseDongle+Reboot
@@ -1587,6 +1753,11 @@ class CarlinkManager(
             logInfo("[USB] Already disconnected, ignoring detach", tag = Logger.Tags.USB)
             return
         }
+
+        // A real detach (replug, head-unit sleep/wake) is a fresh start for the phone-arrival
+        // watchdog. The watchdog's own adapter reboot never reaches here: its stop() has
+        // already set DISCONNECTED, so that detach is ignored above.
+        connectWatchdogCycles = 0
 
         // Trigger recovery through the error handler path
         // This ensures consistent recovery behavior
@@ -2012,6 +2183,7 @@ class CarlinkManager(
 
                 // Reset reconnect attempts and escalation on successful connection
                 reconnectAttempts = 0
+                connectWatchdogCycles = 0
                 consecutiveNoResponse = 0
                 shortLivedStreamingCount = 0
                 hadPriorSession = true
@@ -2186,11 +2358,24 @@ class CarlinkManager(
                         setStatusText("Scanning for phone...")
                     }
                     logDebug("[CMD] SCANNING_DEVICE", tag = Logger.Tags.ADAPTR)
+                } else if (message.command == CommandMapping.DEVICE_NOT_FOUND ||
+                    message.command == CommandMapping.CONNECT_DEVICE_FAILED
+                ) {
+                    // Status only (not a disconnect), but the adapter does not always retry
+                    // on its own. Ask it to scan again if we are still waiting for a known phone.
+                    logInfo(
+                        "[CMD] ${message.command.name} - adapter could not reach the phone",
+                        tag = Logger.Tags.ADAPTR,
+                    )
+                    if (_deviceList.isNotEmpty() && connectWatchdogJob?.isActive == true) {
+                        retryWirelessConnect("adapter reported ${message.command.name}")
+                    }
                 } else if (message.command == CommandMapping.BT_CONNECTED ||
                     message.command == CommandMapping.DEVICE_FOUND
                 ) {
                     setStatusText("Phone found — connecting...")
                     logDebug("[CMD] ${message.command.name}", tag = Logger.Tags.ADAPTR)
+                    noteConnectProgress(message.command.name)
                 } else if (message.command == CommandMapping.REQUEST_NAVI_SCREEN_FOCUS) {
                     // Step 3 of the three-step 508 handshake: adapter sent 508 back in reply to
                     // our proactive step-1 send (CommandMessage handler in PluggedMessage at ~L1805).
@@ -2359,6 +2544,7 @@ class CarlinkManager(
                 } else if (message.phase == 7) {
                     setStatusText("Phone connecting...")
                     logDebug("[PHASE] ${message.phase} (${message.phaseName})", tag = Logger.Tags.ADAPTR)
+                    noteConnectProgress("phase 7")
                 } else {
                     logDebug("[PHASE] ${message.phase} (${message.phaseName})", tag = Logger.Tags.ADAPTR)
                 }
@@ -3269,8 +3455,10 @@ class CarlinkManager(
     }
 
     private fun clearPairTimeout() {
-        pairTimeout?.cancel()
-        pairTimeout = null
+        connectWatchdogJob?.let {
+            it.cancel()
+            connectWatchdogJob = null
+        }
     }
 
     /**
